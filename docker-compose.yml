@@ -1,0 +1,98 @@
+version: "3.8"
+
+# Docker Compose configuration for the HelsaCure monorepo.  This file
+# orchestrates the application stack, which includes a PostgreSQL
+# database, a Meilisearch search engine, a Laravel API, a Next.js
+# frontend, an Nginx reverse proxy and a certbot container for
+# automatically renewing SSL certificates.  Environment variables
+# required by the services are loaded from dedicated `.env.api` and
+# `.env.web` files in the project root.  See the README for
+# instructions on generating SSL certificates and starting the stack.
+
+services:
+  db:
+    image: postgres:16
+    restart: always
+    environment:
+      POSTGRES_DB: helsacure
+      POSTGRES_USER: helsa
+      POSTGRES_PASSWORD: secret
+    volumes:
+      - db_data:/var/lib/postgresql/data
+
+  meilisearch:
+    image: getmeili/meilisearch:latest
+    restart: unless-stopped
+    environment:
+      MEILI_MASTER_KEY: ${MEILISEARCH_KEY}
+    volumes:
+      - meili_data:/meili_data
+    # expose port internally only; not published to host
+
+  api:
+    build:
+      context: ./api
+    env_file:
+      - .env.api
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_DATABASE: helsacure
+      DB_USERNAME: helsa
+      DB_PASSWORD: secret
+      MEILISEARCH_HOST: http://meilisearch:7700
+      MEILISEARCH_KEY: ${MEILISEARCH_KEY}
+    volumes:
+      - storage:/var/www/html/storage
+    restart: unless-stopped
+    depends_on:
+      - db
+      - meilisearch
+
+  web:
+    build:
+      context: ./web
+    env_file:
+      - .env.web
+    restart: unless-stopped
+    depends_on:
+      - api
+
+  nginx:
+    image: nginx:alpine
+    depends_on:
+      - api
+      - web
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infra/certbot/conf:/etc/letsencrypt:ro
+      - ./infra/certbot/www:/var/www/certbot:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    restart: unless-stopped
+
+  certbot:
+    image: certbot/certbot
+    volumes:
+      - ./infra/certbot/conf:/etc/letsencrypt
+      - ./infra/certbot/www:/var/www/certbot
+    entrypoint: "/bin/sh -c"
+    # The certbot container runs in the background and renews
+    # certificates every 12 hours.  It uses the webroot challenge
+    # through the nginx container.  After a successful renewal the
+    # nginx service will be reloaded to pick up new certificates.
+    command: >
+      "trap exit TERM; while :; do \
+        sleep 12h & wait $${!}; \
+        echo 'Running certificate renewal...'; \
+        certbot renew --webroot -w /var/www/certbot --quiet \
+          --deploy-hook \"nginx -s reload\"; \
+      done"
+    depends_on:
+      - nginx
+
+volumes:
+  db_data:
+  meili_data:
+  storage:
